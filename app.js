@@ -40,7 +40,7 @@ const state = {
   isShoppingReorderMode: false,
   shoppingList: JSON.parse(localStorage.getItem(STORAGE_KEYS.SHOPPING) || '[]'),
   isSyncing: false,
-  pendingCompletions: new Map(), // taskId -> intervalId
+  pendingCompletions: new Map(), // taskId -> { intervalId, remainingDots, li, checkbox, dotsContainer, task }
   pendingShoppingCompletions: new Map(), // itemId -> { intervalId, remainingDots, li, checkbox, dotsContainer }
   editingTaskId: null,
   activeParentTask: null // Tarefa pai aberta no modal de subtarefas
@@ -534,11 +534,140 @@ function closeSubtasksModal() {
   renderAll();
 }
 
+function getDescendantTaskIds(taskId) {
+  const result = new Set([String(taskId)]);
+  const queue = [String(taskId)];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    state.tasks.forEach(t => {
+      if (String(t.parent_id) === current) {
+        const childId = String(t.id);
+        if (!result.has(childId)) {
+          result.add(childId);
+          queue.push(childId);
+        }
+      }
+    });
+  }
+  return result;
+}
+
+function getSubtasksOf(parentId) {
+  const key = String(parentId);
+  return state.tasks
+    .filter(t => String(t.parent_id) === key)
+    .sort((a, b) => (a.child_order ?? a.order ?? 0) - (b.child_order ?? b.order ?? 0));
+}
+
+function buildInlineSubtasksList(parentId, depth = 0) {
+  if (depth > 3) return null;
+  const subtasks = getSubtasksOf(parentId);
+  if (subtasks.length === 0) return null;
+
+  const ul = document.createElement('ul');
+  ul.className = 'inline-subtasks-list';
+
+  subtasks.forEach(sub => {
+    const subKey = String(sub.id);
+    const subLi = document.createElement('li');
+    subLi.className = 'inline-subtask-item';
+    subLi.dataset.id = subKey;
+
+    const subRow = document.createElement('div');
+    subRow.className = 'inline-subtask-row';
+
+    const subCheckboxWrap = document.createElement('div');
+    subCheckboxWrap.className = 'inline-subtask-checkbox-wrap';
+
+    const subCheckbox = document.createElement('button');
+    subCheckbox.type = 'button';
+    subCheckbox.className = `inline-subtask-checkbox priority-${sub.priority || 1}`;
+    subCheckbox.setAttribute('aria-label', 'Concluir subtarefa');
+    subCheckbox.textContent = sub.priority === 4 ? '!' : '';
+
+    const subDots = document.createElement('div');
+    subDots.className = 'countdown-dots hidden';
+
+    const pending = state.pendingCompletions.get(subKey);
+    if (pending) {
+      subLi.classList.add('completing');
+      subCheckbox.textContent = '✓';
+      subDots.classList.remove('hidden');
+      renderVerticalDots(subDots, pending.remainingDots);
+      pending.li = subLi;
+      pending.checkbox = subCheckbox;
+      pending.dotsContainer = subDots;
+      pending.task = sub;
+    }
+
+    subCheckboxWrap.appendChild(subCheckbox);
+    subCheckboxWrap.appendChild(subDots);
+
+    const subContent = document.createElement('div');
+    subContent.className = 'inline-subtask-content';
+
+    const subTitle = document.createElement('div');
+    subTitle.className = 'inline-subtask-title';
+    subTitle.textContent = sub.content;
+    subContent.appendChild(subTitle);
+
+    if (sub.description && sub.description.trim()) {
+      const subDesc = document.createElement('div');
+      subDesc.className = 'inline-subtask-desc task-desc';
+      subDesc.innerHTML = renderMarkdown(sub.description);
+      subContent.appendChild(subDesc);
+    }
+
+    const subMeta = document.createElement('div');
+    subMeta.className = 'inline-subtask-meta';
+
+    if (sub.priority && sub.priority > 1) {
+      const prioMap = { 4: 'P1', 3: 'P2', 2: 'P3' };
+      const prioTag = document.createElement('span');
+      prioTag.className = 'tag-priority';
+      prioTag.textContent = prioMap[sub.priority];
+      subMeta.appendChild(prioTag);
+    }
+
+    if (sub.due && sub.due.date) {
+      const dueTag = document.createElement('span');
+      const overdue = isOverdue(sub);
+      const isTodayDue = sub.due.date.substring(0, 10) === getTodayIso();
+      dueTag.className = `tag-due ${overdue ? 'overdue' : ''} ${isTodayDue ? 'today' : ''}`.trim();
+      dueTag.textContent = formatDueDate(sub.due.date);
+      subMeta.appendChild(dueTag);
+    }
+
+    if (subMeta.children.length > 0) {
+      subContent.appendChild(subMeta);
+    }
+
+    subRow.appendChild(subCheckboxWrap);
+    subRow.appendChild(subContent);
+
+    subRow.addEventListener('click', (e) => {
+      if (e.target.closest('a')) return;
+      toggleCompleteTaskWithCountdown(sub, subLi, subCheckbox, subDots);
+    });
+
+    subLi.appendChild(subRow);
+
+    const nestedList = buildInlineSubtasksList(sub.id, depth + 1);
+    if (nestedList) {
+      subLi.appendChild(nestedList);
+    }
+
+    ul.appendChild(subLi);
+  });
+
+  return ul;
+}
+
 function renderSubtasksModalList() {
   if (!state.activeParentTask) return;
 
   const parentId = String(state.activeParentTask.id);
-  const subtasks = state.tasks.filter(t => String(t.parent_id) === parentId);
+  const subtasks = getSubtasksOf(parentId);
 
   els.subtasksList.innerHTML = '';
 
@@ -549,6 +678,7 @@ function renderSubtasksModalList() {
   }
 
   subtasks.forEach(sub => {
+    const subKey = String(sub.id);
     const li = document.createElement('li');
     li.className = 'task-item';
 
@@ -562,9 +692,22 @@ function renderSubtasksModalList() {
     checkbox.type = 'button';
     checkbox.className = `task-checkbox priority-${sub.priority || 1}`;
     checkbox.setAttribute('aria-label', 'Concluir subtarefa');
+    checkbox.textContent = sub.priority === 4 ? '!' : '';
 
     const dotsContainer = document.createElement('div');
     dotsContainer.className = 'countdown-dots hidden';
+
+    const pending = state.pendingCompletions.get(subKey);
+    if (pending) {
+      li.classList.add('completing');
+      checkbox.textContent = '✓';
+      dotsContainer.classList.remove('hidden');
+      renderVerticalDots(dotsContainer, pending.remainingDots);
+      pending.li = li;
+      pending.checkbox = checkbox;
+      pending.dotsContainer = dotsContainer;
+      pending.task = sub;
+    }
 
     checkbox.addEventListener('click', () =>
       toggleCompleteTaskWithCountdown(sub, li, checkbox, dotsContainer)
@@ -688,12 +831,18 @@ function toggleCompleteTaskWithCountdown(task, liElement, checkboxBtn, dotsConta
   const key = String(task.id);
 
   if (state.pendingCompletions.has(key)) {
-    clearInterval(state.pendingCompletions.get(key));
+    const pending = state.pendingCompletions.get(key);
+    clearInterval(pending.intervalId);
     state.pendingCompletions.delete(key);
-    liElement.classList.remove('completing');
-    checkboxBtn.textContent = task.priority === 4 ? '!' : '';
-    dotsContainer.innerHTML = '';
-    dotsContainer.classList.add('hidden');
+    const targetLi = pending.li || liElement;
+    const targetCheckbox = pending.checkbox || checkboxBtn;
+    const targetDots = pending.dotsContainer || dotsContainer;
+    if (targetLi) targetLi.classList.remove('completing');
+    if (targetCheckbox) targetCheckbox.textContent = task.priority === 4 ? '!' : '';
+    if (targetDots) {
+      targetDots.innerHTML = '';
+      targetDots.classList.add('hidden');
+    }
     return;
   }
 
@@ -701,39 +850,59 @@ function toggleCompleteTaskWithCountdown(task, liElement, checkboxBtn, dotsConta
   checkboxBtn.textContent = '✓';
   dotsContainer.classList.remove('hidden');
 
-  let remainingDots = 3;
-  renderVerticalDots(dotsContainer, remainingDots);
+  const entry = {
+    intervalId: null,
+    remainingDots: 3,
+    li: liElement,
+    checkbox: checkboxBtn,
+    dotsContainer,
+    task
+  };
 
-  const intervalId = setInterval(async () => {
-    remainingDots -= 1;
+  renderVerticalDots(entry.dotsContainer, entry.remainingDots);
 
-    if (remainingDots > 0) {
-      renderVerticalDots(dotsContainer, remainingDots);
+  entry.intervalId = setInterval(async () => {
+    entry.remainingDots -= 1;
+
+    if (entry.remainingDots > 0) {
+      if (entry.dotsContainer) {
+        renderVerticalDots(entry.dotsContainer, entry.remainingDots);
+      }
     } else {
-      clearInterval(intervalId);
+      clearInterval(entry.intervalId);
       state.pendingCompletions.delete(key);
-      dotsContainer.innerHTML = '';
+      if (entry.dotsContainer) {
+        entry.dotsContainer.innerHTML = '';
+      }
 
       try {
         if (state.token && !key.startsWith('local-')) {
           await todoistFetch(`/tasks/${task.id}/close`, { method: 'POST' });
         }
-        state.tasks = state.tasks.filter(t => String(t.id) !== key && String(t.parent_id) !== key);
+        const removedIds = getDescendantTaskIds(key);
+        removedIds.forEach(id => {
+          if (id !== key && state.pendingCompletions.has(id)) {
+            const childPending = state.pendingCompletions.get(id);
+            clearInterval(childPending.intervalId);
+            state.pendingCompletions.delete(id);
+          }
+        });
+        state.tasks = state.tasks.filter(t => !removedIds.has(String(t.id)));
         saveCache();
         renderAll();
         if (state.activeParentTask) {
           renderSubtasksModalList();
         }
       } catch (err) {
-        liElement.classList.remove('completing');
-        checkboxBtn.textContent = task.priority === 4 ? '!' : '';
-        dotsContainer.classList.add('hidden');
+        if (entry.li) entry.li.classList.remove('completing');
+        if (entry.checkbox) entry.checkbox.textContent = task.priority === 4 ? '!' : '';
+        if (entry.dotsContainer) entry.dotsContainer.classList.add('hidden');
         showAlert(`Erro ao concluir tarefa: ${err.message}`);
       }
     }
   }, 650);
 
-  state.pendingCompletions.set(key, intervalId);
+  state.pendingCompletions.set(key, entry);
 }
 
 function renderVerticalDots(container, count) {
@@ -753,16 +922,20 @@ async function deleteTask(taskId) {
     return;
   }
 
-  if (state.pendingCompletions.has(key)) {
-    clearInterval(state.pendingCompletions.get(key));
-    state.pendingCompletions.delete(key);
-  }
+  const removedIds = getDescendantTaskIds(key);
+  removedIds.forEach(id => {
+    if (state.pendingCompletions.has(id)) {
+      const pending = state.pendingCompletions.get(id);
+      clearInterval(pending.intervalId);
+      state.pendingCompletions.delete(id);
+    }
+  });
 
   try {
     if (state.token && !key.startsWith('local-')) {
       await todoistFetch(`/tasks/${taskId}`, { method: 'DELETE' });
     }
-    state.tasks = state.tasks.filter(t => String(t.id) !== key && String(t.parent_id) !== key);
+    state.tasks = state.tasks.filter(t => !removedIds.has(String(t.id)));
     saveCache();
     renderAll();
     if (state.activeParentTask) {
@@ -1652,8 +1825,9 @@ function renderTasks() {
   }
 
   filtered.forEach(task => {
-    const isEditing = String(state.editingTaskId) === String(task.id);
-    const subtasks = state.tasks.filter(t => String(t.parent_id) === String(task.id));
+    const taskKey = String(task.id);
+    const isEditing = String(state.editingTaskId) === taskKey;
+    const subtasks = getSubtasksOf(task.id);
 
     const li = document.createElement('li');
     li.className = 'task-item';
@@ -1672,6 +1846,20 @@ function renderTasks() {
 
     const dotsContainer = document.createElement('div');
     dotsContainer.className = 'countdown-dots hidden';
+
+    if (!isEditing) {
+      const pending = state.pendingCompletions.get(taskKey);
+      if (pending) {
+        li.classList.add('completing');
+        checkbox.textContent = '✓';
+        dotsContainer.classList.remove('hidden');
+        renderVerticalDots(dotsContainer, pending.remainingDots);
+        pending.li = li;
+        pending.checkbox = checkbox;
+        pending.dotsContainer = dotsContainer;
+        pending.task = task;
+      }
+    }
 
     checkbox.addEventListener('click', () =>
       toggleCompleteTaskWithCountdown(task, li, checkbox, dotsContainer)
@@ -1820,15 +2008,6 @@ function renderTasks() {
         meta.appendChild(dueTag);
       }
 
-      if (subtasks.length > 0) {
-        const subTag = document.createElement('span');
-        subTag.className = 'tag-subtasks';
-        subTag.textContent = `↳ ${subtasks.length}`;
-        subTag.title = `Abrir subtarefas (${subtasks.length})`;
-        subTag.addEventListener('click', () => openSubtasksModal(task));
-        meta.appendChild(subTag);
-      }
-
       if (meta.children.length > 0) {
         contentWrap.appendChild(meta);
       }
@@ -1838,7 +2017,6 @@ function renderTasks() {
       left.appendChild(checkboxWrap);
     }
     left.appendChild(contentWrap);
-    li.appendChild(left);
 
     // Durante a edição, os botões de ação e excluir NUNCA são renderizados
     if (!isEditing) {
@@ -1879,7 +2057,21 @@ function renderTasks() {
       delBtn.addEventListener('click', () => deleteTask(task.id));
       actions.appendChild(delBtn);
 
-      li.appendChild(actions);
+      const inlineSubtasksList = subtasks.length > 0 ? buildInlineSubtasksList(task.id, 0) : null;
+      if (inlineSubtasksList) {
+        li.classList.add('has-inline-subtasks');
+        const mainRow = document.createElement('div');
+        mainRow.className = 'task-main-row';
+        mainRow.appendChild(left);
+        mainRow.appendChild(actions);
+        li.appendChild(mainRow);
+        li.appendChild(inlineSubtasksList);
+      } else {
+        li.appendChild(left);
+        li.appendChild(actions);
+      }
+    } else {
+      li.appendChild(left);
     }
     els.tasksList.appendChild(li);
   });

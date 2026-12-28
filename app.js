@@ -15,7 +15,8 @@ const ICONS = {
   EDIT: `<svg class="icon-svg icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`,
   CLOSE: `<svg class="icon-svg icon-sm" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
   CHECK: `<svg class="icon-svg icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`,
-  SUBTASK: `<svg class="icon-svg icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/></svg>`
+  SUBTASK: `<svg class="icon-svg icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/></svg>`,
+  DRAG: `<svg class="icon-svg icon-sm" viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>`
 };
 
 const STORAGE_KEYS = {
@@ -36,12 +37,16 @@ const state = {
   activeFilter: localStorage.getItem(STORAGE_KEYS.ACTIVE_FILTER) || 'all', // 'all', 'today' ou 'label:<name>'
   currentView: localStorage.getItem(STORAGE_KEYS.VIEW) || 'tasks', // 'tasks' ou 'shopping'
   isMarketMode: localStorage.getItem(STORAGE_KEYS.MARKET_MODE) === 'true',
+  isShoppingReorderMode: false,
   shoppingList: JSON.parse(localStorage.getItem(STORAGE_KEYS.SHOPPING) || '[]'),
   isSyncing: false,
   pendingCompletions: new Map(), // taskId -> intervalId
+  pendingShoppingCompletions: new Map(), // itemId -> { intervalId, remainingDots, li, checkbox, dotsContainer }
   editingTaskId: null,
   activeParentTask: null // Tarefa pai aberta no modal de subtarefas
 };
+
+let shoppingDrag = null;
 
 // Elementos DOM
 const els = {
@@ -74,7 +79,7 @@ const els = {
   shoppingEmpty: document.getElementById('shopping-empty'),
   shoppingCountText: document.getElementById('shopping-count-text'),
   btnToggleMarketMode: document.getElementById('btn-toggle-market-mode'),
-  btnClearCompletedShopping: document.getElementById('btn-clear-completed-shopping'),
+  btnToggleReorderShopping: document.getElementById('btn-toggle-reorder-shopping'),
   tasksCount: document.getElementById('tasks-count'),
   footerTag: document.getElementById('footer-tag'),
   lastSyncTime: document.getElementById('sync-status'),
@@ -104,6 +109,13 @@ const els = {
    ========================================================================== */
 function init() {
   bindEvents();
+
+  const initialShoppingCount = state.shoppingList.length;
+  state.shoppingList = state.shoppingList.filter(it => !it.completed);
+  if (state.shoppingList.length !== initialShoppingCount) {
+    saveShoppingList();
+  }
+
   switchView(state.currentView, true);
 
   const lastSync = localStorage.getItem(STORAGE_KEYS.LAST_SYNC);
@@ -790,6 +802,8 @@ function switchView(viewName, isInitial = false) {
       setTimeout(() => els.shoppingInput.focus(), 50);
     }
   } else {
+    cancelShoppingDrag();
+    state.isShoppingReorderMode = false;
     if (els.shoppingSection) els.shoppingSection.classList.add('hidden');
     if (els.tasksMain) els.tasksMain.classList.remove('hidden');
     if (els.projectsNav) els.projectsNav.classList.remove('hidden');
@@ -812,11 +826,22 @@ function saveShoppingList() {
 
 function renderShoppingList() {
   if (!els.shoppingList) return;
+  cancelShoppingDrag();
   els.shoppingList.innerHTML = '';
 
+  const items = state.shoppingList || [];
+  const total = items.length;
+
+  if (state.isShoppingReorderMode && total < 2) {
+    state.isShoppingReorderMode = false;
+  }
+
   const isMarket = !!state.isMarketMode;
+  const isReorder = !!state.isShoppingReorderMode;
+
   if (els.shoppingSection) {
     els.shoppingSection.classList.toggle('is-market-mode', isMarket);
+    els.shoppingSection.classList.toggle('is-reorder-mode', isReorder);
   }
 
   if (els.btnToggleMarketMode) {
@@ -827,10 +852,14 @@ function renderShoppingList() {
       : 'Ocultar campo de adição e focar apenas nas compras';
   }
 
-  const items = state.shoppingList || [];
-  const total = items.length;
-  const completed = items.filter(it => it.completed).length;
-  const pending = total - completed;
+  if (els.btnToggleReorderShopping) {
+    els.btnToggleReorderShopping.disabled = total < 2 && !isReorder;
+    els.btnToggleReorderShopping.classList.toggle('active', isReorder);
+    els.btnToggleReorderShopping.textContent = isReorder ? '✓ Reordenar' : 'Reordenar';
+    els.btnToggleReorderShopping.title = isReorder
+      ? 'Concluir reordenação da lista de compras'
+      : 'Ativar modo de reordenação por arraste';
+  }
 
   if (total === 0) {
     if (els.shoppingEmpty) els.shoppingEmpty.classList.remove('hidden');
@@ -839,38 +868,47 @@ function renderShoppingList() {
   }
 
   if (els.shoppingCountText) {
-    els.shoppingCountText.textContent = `${total} ${total === 1 ? 'item' : 'itens'} (${completed} ${completed === 1 ? 'comprado' : 'comprados'})`;
+    els.shoppingCountText.textContent = isReorder
+      ? 'arraste para ordenar'
+      : `${total} ${total === 1 ? 'item' : 'itens'}`;
   }
 
   // Atualiza rodapé
   if (els.tasksCount) {
-    els.tasksCount.textContent = `${pending} ${pending === 1 ? 'a comprar' : 'a comprar'}`;
+    els.tasksCount.textContent = `${total} a comprar`;
   }
   if (els.footerTag) {
-    els.footerTag.textContent = isMarket ? 'mercado' : 'compras';
-    els.footerTag.className = `footer-tag ${isMarket ? 'today' : ''}`.trim();
-    els.footerTag.title = isMarket ? 'No Modo Mercado' : 'Lista de compras local';
+    if (isReorder) {
+      els.footerTag.textContent = 'reordenar';
+      els.footerTag.className = 'footer-tag today';
+      els.footerTag.title = 'Reordenando lista de compras';
+    } else if (isMarket) {
+      els.footerTag.textContent = 'mercado';
+      els.footerTag.className = 'footer-tag today';
+      els.footerTag.title = 'No Modo Mercado';
+    } else {
+      els.footerTag.textContent = 'compras';
+      els.footerTag.className = 'footer-tag';
+      els.footerTag.title = 'Lista de compras local';
+    }
     els.footerTag.classList.remove('hidden');
   }
-  updateSyncStatus(isMarket ? 'modo mercado' : 'lista local', isMarket);
+  if (isReorder) {
+    updateSyncStatus('arraste os itens', true);
+  } else if (isMarket) {
+    updateSyncStatus('modo mercado', true);
+  } else {
+    updateSyncStatus('lista local', false);
+  }
 
   items.forEach(item => {
+    const key = String(item.id);
     const li = document.createElement('li');
-    li.className = `task-item shopping-item ${item.completed ? 'completed' : ''}`.trim();
+    li.className = 'task-item shopping-item';
+    li.dataset.id = key;
 
     const left = document.createElement('div');
     left.className = 'task-left';
-
-    const checkboxWrap = document.createElement('div');
-    checkboxWrap.className = 'task-checkbox-wrap';
-
-    const checkbox = document.createElement('button');
-    checkbox.type = 'button';
-    checkbox.className = 'task-checkbox';
-    checkbox.setAttribute('aria-label', item.completed ? 'Desmarcar item' : 'Marcar item como comprado');
-    checkbox.textContent = item.completed ? '✓' : '';
-
-    checkboxWrap.appendChild(checkbox);
 
     const contentWrap = document.createElement('div');
     contentWrap.className = 'task-content-wrap';
@@ -880,35 +918,76 @@ function renderShoppingList() {
     title.textContent = item.text;
     contentWrap.appendChild(title);
 
-    left.appendChild(checkboxWrap);
-    left.appendChild(contentWrap);
+    if (isReorder) {
+      const handle = document.createElement('span');
+      handle.className = 'shopping-drag-handle';
+      handle.setAttribute('aria-label', `Arrastar ${item.text}`);
+      handle.innerHTML = ICONS.DRAG;
 
-    // No modo mercado, toda a linha responde ao clique com área ampla e segura
-    li.addEventListener('click', (e) => {
-      if (e.target.closest('.btn-task-action')) return;
-      toggleShoppingItem(item.id);
-    });
+      left.appendChild(handle);
+      left.appendChild(contentWrap);
+      li.appendChild(left);
 
-    const actions = document.createElement('div');
-    actions.className = 'task-actions';
+      attachShoppingDragEvents(li, handle);
+    } else {
+      const checkboxWrap = document.createElement('div');
+      checkboxWrap.className = 'task-checkbox-wrap';
 
-    const delBtn = document.createElement('button');
-    delBtn.type = 'button';
-    delBtn.className = 'btn-task-action';
-    delBtn.title = 'Remover item';
-    delBtn.setAttribute('aria-label', 'Remover item');
-    delBtn.innerHTML = ICONS.CLOSE;
-    delBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      deleteShoppingItem(item.id);
-    });
-    actions.appendChild(delBtn);
+      const checkbox = document.createElement('button');
+      checkbox.type = 'button';
+      checkbox.className = 'task-checkbox';
+      checkbox.setAttribute('aria-label', 'Marcar item como comprado');
 
-    li.appendChild(left);
-    li.appendChild(actions);
+      const dotsContainer = document.createElement('div');
+      dotsContainer.className = 'countdown-dots hidden';
+
+      const pending = state.pendingShoppingCompletions.get(key);
+      if (pending) {
+        li.classList.add('completing');
+        checkbox.textContent = '✓';
+        checkbox.setAttribute('aria-label', 'Cancelar conclusão do item');
+        dotsContainer.classList.remove('hidden');
+        renderVerticalDots(dotsContainer, pending.remainingDots);
+        pending.li = li;
+        pending.checkbox = checkbox;
+        pending.dotsContainer = dotsContainer;
+      }
+
+      checkboxWrap.appendChild(checkbox);
+      checkboxWrap.appendChild(dotsContainer);
+
+      left.appendChild(checkboxWrap);
+      left.appendChild(contentWrap);
+
+      // Toda a linha responde ao clique (exceto botão remover)
+      li.addEventListener('click', (e) => {
+        if (e.target.closest('.btn-task-action')) return;
+        toggleCompleteShoppingItemWithCountdown(item, li, checkbox, dotsContainer);
+      });
+
+      const actions = document.createElement('div');
+      actions.className = 'task-actions';
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn-task-action';
+      delBtn.title = 'Remover item';
+      delBtn.setAttribute('aria-label', 'Remover item');
+      delBtn.innerHTML = ICONS.CLOSE;
+      delBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        deleteShoppingItem(item.id);
+      });
+      actions.appendChild(delBtn);
+
+      li.appendChild(left);
+      li.appendChild(actions);
+    }
 
     els.shoppingList.appendChild(li);
   });
+
+  updateShoppingListFitsViewport();
 }
 
 function handleAddShopping(e) {
@@ -931,28 +1010,366 @@ function handleAddShopping(e) {
   els.shoppingInput.focus();
 }
 
-function toggleShoppingItem(id) {
-  const item = state.shoppingList.find(it => it.id === id);
-  if (!item) return;
+function cancelPendingShoppingCompletion(id) {
+  const key = String(id);
+  const pending = state.pendingShoppingCompletions.get(key);
+  if (!pending) return;
 
-  item.completed = !item.completed;
-  saveShoppingList();
-  renderShoppingList();
+  clearInterval(pending.intervalId);
+  state.pendingShoppingCompletions.delete(key);
+
+  if (pending.li) pending.li.classList.remove('completing');
+  if (pending.checkbox) {
+    pending.checkbox.textContent = '';
+    pending.checkbox.setAttribute('aria-label', 'Marcar item como comprado');
+  }
+  if (pending.dotsContainer) {
+    pending.dotsContainer.innerHTML = '';
+    pending.dotsContainer.classList.add('hidden');
+  }
+}
+
+function cancelAllPendingShoppingCompletions() {
+  Array.from(state.pendingShoppingCompletions.keys()).forEach(cancelPendingShoppingCompletion);
+}
+
+function toggleCompleteShoppingItemWithCountdown(item, liElement, checkboxBtn, dotsContainer) {
+  const key = String(item.id);
+
+  if (state.pendingShoppingCompletions.has(key)) {
+    cancelPendingShoppingCompletion(key);
+    return;
+  }
+
+  liElement.classList.add('completing');
+  checkboxBtn.textContent = '✓';
+  checkboxBtn.setAttribute('aria-label', 'Cancelar conclusão do item');
+  dotsContainer.classList.remove('hidden');
+
+  const entry = {
+    intervalId: null,
+    remainingDots: 3,
+    li: liElement,
+    checkbox: checkboxBtn,
+    dotsContainer
+  };
+
+  renderVerticalDots(entry.dotsContainer, entry.remainingDots);
+
+  entry.intervalId = setInterval(() => {
+    entry.remainingDots -= 1;
+
+    if (entry.remainingDots > 0) {
+      if (entry.dotsContainer) {
+        renderVerticalDots(entry.dotsContainer, entry.remainingDots);
+      }
+    } else {
+      clearInterval(entry.intervalId);
+      state.pendingShoppingCompletions.delete(key);
+      if (entry.dotsContainer) {
+        entry.dotsContainer.innerHTML = '';
+      }
+
+      state.shoppingList = state.shoppingList.filter(it => String(it.id) !== key);
+      saveShoppingList();
+      if (state.currentView === 'shopping') {
+        renderShoppingList();
+      }
+    }
+  }, 650);
+
+  state.pendingShoppingCompletions.set(key, entry);
 }
 
 function deleteShoppingItem(id) {
-  state.shoppingList = state.shoppingList.filter(it => it.id !== id);
+  cancelPendingShoppingCompletion(id);
+  const key = String(id);
+  state.shoppingList = state.shoppingList.filter(it => String(it.id) !== key);
   saveShoppingList();
   renderShoppingList();
 }
 
-function clearCompletedShopping() {
-  const completedCount = state.shoppingList.filter(it => it.completed).length;
-  if (completedCount === 0) return;
+function updateShoppingListFitsViewport() {
+  if (!els.shoppingList) return;
+  const docEl = document.documentElement;
+  const viewportH = window.innerHeight || docEl.clientHeight || 0;
+  const fits = docEl.scrollHeight <= viewportH + 2;
+  els.shoppingList.classList.toggle('shopping-list-fits', fits);
+}
 
-  state.shoppingList = state.shoppingList.filter(it => !it.completed);
-  saveShoppingList();
-  renderShoppingList();
+function attachShoppingDragEvents(li, handle) {
+  li.addEventListener('pointerdown', (e) => {
+    if (!state.isShoppingReorderMode || shoppingDrag) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    const onHandle = Boolean(e.target.closest('.shopping-drag-handle'));
+    const listFits = Boolean(els.shoppingList && els.shoppingList.classList.contains('shopping-list-fits'));
+
+    if (e.pointerType === 'mouse' || onHandle || listFits) {
+      e.preventDefault();
+      startShoppingDrag(li, e.clientY, 'pointer', e.pointerId, onHandle ? handle : li);
+    }
+  });
+
+  li.addEventListener('touchstart', (e) => {
+    if (!state.isShoppingReorderMode || shoppingDrag) return;
+    if (e.target.closest('.shopping-drag-handle')) return;
+    if (els.shoppingList && els.shoppingList.classList.contains('shopping-list-fits')) return;
+    if (!e.touches || e.touches.length !== 1) return;
+
+    const touch = e.touches[0];
+    const drag = {
+      mode: 'touch-hold',
+      item: li,
+      pointerId: null,
+      captureTarget: null,
+      touchId: touch.identifier,
+      startX: touch.clientX,
+      startY: touch.clientY,
+      lastY: touch.clientY,
+      active: false,
+      didMove: false,
+      holdTimer: null,
+      autoScrollTimer: null
+    };
+    drag.holdTimer = setTimeout(() => {
+      if (shoppingDrag !== drag || drag.active) return;
+      activateShoppingDrag(drag);
+    }, 200);
+    shoppingDrag = drag;
+  }, { passive: true });
+}
+
+function activateShoppingDrag(drag) {
+  if (!drag || drag.active) return;
+  drag.active = true;
+  if (drag.holdTimer) {
+    clearTimeout(drag.holdTimer);
+    drag.holdTimer = null;
+  }
+  drag.item.classList.add('is-dragging');
+  document.body.classList.add('is-shopping-dragging');
+
+  if (drag.mode === 'pointer' && drag.captureTarget && drag.pointerId !== null) {
+    try {
+      if (typeof drag.captureTarget.setPointerCapture === 'function') {
+        drag.captureTarget.setPointerCapture(drag.pointerId);
+      }
+    } catch (_) {}
+  }
+
+  updateShoppingAutoScroll(drag.lastY);
+}
+
+function startShoppingDrag(li, clientY, mode = 'pointer', pointerId = null, captureTarget = null) {
+  const drag = {
+    mode,
+    item: li,
+    pointerId,
+    captureTarget,
+    touchId: null,
+    startX: 0,
+    startY: clientY,
+    lastY: clientY,
+    active: false,
+    didMove: false,
+    holdTimer: null,
+    autoScrollTimer: null
+  };
+  shoppingDrag = drag;
+  activateShoppingDrag(drag);
+}
+
+function reorderDraggedItemAtY(clientY) {
+  if (!shoppingDrag || !shoppingDrag.active || !els.shoppingList) return;
+  const dragEl = shoppingDrag.item;
+  const list = els.shoppingList;
+  const siblings = Array.from(list.children).filter(el => el !== dragEl);
+  if (siblings.length === 0) return;
+
+  let insertBeforeEl = null;
+  for (const sibling of siblings) {
+    const rect = sibling.getBoundingClientRect();
+    const midpoint = rect.top + rect.height / 2;
+    if (clientY < midpoint) {
+      insertBeforeEl = sibling;
+      break;
+    }
+  }
+
+  if (insertBeforeEl) {
+    if (dragEl.nextElementSibling !== insertBeforeEl) {
+      list.insertBefore(dragEl, insertBeforeEl);
+      shoppingDrag.didMove = true;
+    }
+  } else if (list.lastElementChild !== dragEl) {
+    list.appendChild(dragEl);
+    shoppingDrag.didMove = true;
+  }
+}
+
+function updateShoppingAutoScroll(clientY) {
+  const drag = shoppingDrag;
+  if (!drag || !drag.active) return;
+
+  const EDGE_PX = 60;
+  const STEP_PX = 24;
+  const viewportH = window.innerHeight || document.documentElement.clientHeight || 0;
+
+  let delta = 0;
+  if (clientY < EDGE_PX) {
+    delta = -STEP_PX;
+  } else if (viewportH > 0 && clientY > viewportH - EDGE_PX) {
+    delta = STEP_PX;
+  }
+
+  if (delta === 0) {
+    if (drag.autoScrollTimer) {
+      clearInterval(drag.autoScrollTimer);
+      drag.autoScrollTimer = null;
+    }
+    return;
+  }
+
+  if (!drag.autoScrollTimer) {
+    drag.autoScrollTimer = setInterval(() => {
+      if (shoppingDrag !== drag || !drag.active) {
+        clearInterval(drag.autoScrollTimer);
+        drag.autoScrollTimer = null;
+        return;
+      }
+      const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+      let step = 0;
+      if (drag.lastY < EDGE_PX) {
+        step = -STEP_PX;
+      } else if (vh > 0 && drag.lastY > vh - EDGE_PX) {
+        step = STEP_PX;
+      }
+      if (step === 0) {
+        clearInterval(drag.autoScrollTimer);
+        drag.autoScrollTimer = null;
+        return;
+      }
+      window.scrollBy(0, step);
+      reorderDraggedItemAtY(drag.lastY);
+    }, 50);
+  }
+}
+
+function cleanupShoppingDragVisuals(drag) {
+  if (!drag) return;
+  if (drag.holdTimer) {
+    clearTimeout(drag.holdTimer);
+    drag.holdTimer = null;
+  }
+  if (drag.autoScrollTimer) {
+    clearInterval(drag.autoScrollTimer);
+    drag.autoScrollTimer = null;
+  }
+  if (drag.item) {
+    drag.item.classList.remove('is-dragging');
+  }
+  document.body.classList.remove('is-shopping-dragging');
+
+  if (drag.mode === 'pointer' && drag.captureTarget && drag.pointerId !== null) {
+    try {
+      if (typeof drag.captureTarget.releasePointerCapture === 'function') {
+        drag.captureTarget.releasePointerCapture(drag.pointerId);
+      }
+    } catch (_) {}
+  }
+}
+
+function finishShoppingDrag() {
+  const drag = shoppingDrag;
+  if (!drag) return;
+  shoppingDrag = null;
+  const shouldPersist = drag.active && drag.didMove;
+  cleanupShoppingDragVisuals(drag);
+
+  if (shouldPersist && els.shoppingList) {
+    const orderedIds = Array.from(els.shoppingList.children)
+      .map(el => el.dataset.id)
+      .filter(Boolean);
+    const byId = new Map(state.shoppingList.map(it => [String(it.id), it]));
+    const nextList = [];
+    const seen = new Set();
+
+    orderedIds.forEach(id => {
+      const item = byId.get(id);
+      if (item && !seen.has(id)) {
+        nextList.push(item);
+        seen.add(id);
+      }
+    });
+
+    state.shoppingList.forEach(item => {
+      const id = String(item.id);
+      if (!seen.has(id)) {
+        nextList.push(item);
+        seen.add(id);
+      }
+    });
+
+    state.shoppingList = nextList;
+    saveShoppingList();
+  }
+}
+
+function cancelShoppingDrag() {
+  const drag = shoppingDrag;
+  if (!drag) return;
+  shoppingDrag = null;
+  cleanupShoppingDragVisuals(drag);
+}
+
+function onShoppingPointerMove(e) {
+  if (!shoppingDrag || shoppingDrag.mode !== 'pointer' || e.pointerId !== shoppingDrag.pointerId) return;
+  if (e.cancelable) e.preventDefault();
+  shoppingDrag.lastY = e.clientY;
+  reorderDraggedItemAtY(e.clientY);
+  updateShoppingAutoScroll(e.clientY);
+}
+
+function onShoppingPointerEnd(e) {
+  if (!shoppingDrag || shoppingDrag.mode !== 'pointer' || e.pointerId !== shoppingDrag.pointerId) return;
+  finishShoppingDrag();
+}
+
+function onShoppingTouchMove(e) {
+  if (!shoppingDrag) return;
+  if (shoppingDrag.mode === 'pointer') {
+    if (e.cancelable) e.preventDefault();
+    return;
+  }
+  if (shoppingDrag.mode !== 'touch-hold') return;
+
+  const touches = e.touches ? Array.from(e.touches) : [];
+  const touch = touches.find(t => t.identifier === shoppingDrag.touchId);
+  if (!touch) return;
+
+  if (!shoppingDrag.active) {
+    const dx = touch.clientX - shoppingDrag.startX;
+    const dy = touch.clientY - shoppingDrag.startY;
+    if (Math.hypot(dx, dy) > 8) {
+      cancelShoppingDrag();
+    }
+    return;
+  }
+
+  if (e.cancelable) e.preventDefault();
+  shoppingDrag.lastY = touch.clientY;
+  reorderDraggedItemAtY(touch.clientY);
+  updateShoppingAutoScroll(touch.clientY);
+}
+
+function onShoppingTouchEnd(e) {
+  if (!shoppingDrag || shoppingDrag.mode !== 'touch-hold') return;
+  const remaining = e.touches ? Array.from(e.touches) : [];
+  const stillDown = remaining.some(t => t.identifier === shoppingDrag.touchId);
+  if (!stillDown) {
+    finishShoppingDrag();
+  }
 }
 
 /* ==========================================================================
@@ -1631,15 +2048,42 @@ function bindEvents() {
 
   if (els.btnToggleMarketMode) {
     els.btnToggleMarketMode.addEventListener('click', () => {
+      if (state.isShoppingReorderMode) {
+        cancelShoppingDrag();
+        state.isShoppingReorderMode = false;
+      }
       state.isMarketMode = !state.isMarketMode;
       localStorage.setItem(STORAGE_KEYS.MARKET_MODE, state.isMarketMode);
       renderShoppingList();
     });
   }
 
-  if (els.btnClearCompletedShopping) {
-    els.btnClearCompletedShopping.addEventListener('click', clearCompletedShopping);
+  if (els.btnToggleReorderShopping) {
+    els.btnToggleReorderShopping.addEventListener('click', () => {
+      const nextMode = !state.isShoppingReorderMode;
+      if (nextMode) {
+        if (state.shoppingList.length < 2) return;
+        cancelAllPendingShoppingCompletions();
+      } else {
+        cancelShoppingDrag();
+      }
+      state.isShoppingReorderMode = nextMode;
+      renderShoppingList();
+    });
   }
+
+  document.addEventListener('pointermove', onShoppingPointerMove);
+  document.addEventListener('pointerup', onShoppingPointerEnd);
+  document.addEventListener('pointercancel', onShoppingPointerEnd);
+  document.addEventListener('touchmove', onShoppingTouchMove, { passive: false });
+  document.addEventListener('touchend', onShoppingTouchEnd);
+  document.addEventListener('touchcancel', onShoppingTouchEnd);
+  window.addEventListener('resize', () => {
+    if (state.currentView === 'shopping') {
+      updateShoppingListFitsViewport();
+    }
+  });
+  window.addEventListener('blur', finishShoppingDrag);
 
   els.btnSettings.addEventListener('click', openSettingsModal);
   els.btnCloseSettings.addEventListener('click', closeSettingsModal);

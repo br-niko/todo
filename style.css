@@ -150,6 +150,11 @@ html, body {
   color: var(--bg);
 }
 
+.btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
 .btn-primary:active {
   background-color: var(--bg);
   color: var(--fg);
@@ -827,7 +832,8 @@ textarea:focus {
   padding: 2px 7px;
 }
 
-.btn-market-mode.active {
+.btn-market-mode.active,
+.btn-reorder-mode.active {
   background-color: var(--fg);
   color: var(--bg);
   border-color: var(--fg);
@@ -864,15 +870,14 @@ textarea:focus {
   font-size: 13.5px;
 }
 
+.shopping-item .countdown-dots {
+  height: 18px;
+}
+
 .shopping-item .btn-task-action {
   min-width: 26px;
   min-height: 26px;
   padding: 3px;
-}
-
-.shopping-item.completed .task-title {
-  text-decoration: line-through;
-  opacity: 0.5;
 }
 
 #shopping-empty {
@@ -891,6 +896,65 @@ textarea:focus {
 
 .shopping-section.is-market-mode .shopping-item {
   padding: 6px 2px;
+}
+
+/* MODO REORDENAÇÃO: Arraste discreto em posição (anti-ghosting e-ink) */
+.shopping-section.is-reorder-mode .shopping-add-form {
+  display: none !important;
+}
+
+.shopping-section.is-reorder-mode .shopping-list {
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.shopping-section.is-reorder-mode .shopping-item {
+  padding: 6px 6px;
+  border: var(--border-w) dashed var(--border);
+  border-radius: var(--radius-sm);
+  cursor: grab;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.shopping-section.is-reorder-mode .shopping-item .task-left {
+  align-items: center;
+}
+
+.shopping-section.is-reorder-mode .shopping-list.shopping-list-fits .shopping-item {
+  touch-action: none;
+}
+
+.shopping-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 26px;
+  margin: -4px 0 -4px -4px;
+  padding: 4px;
+  flex-shrink: 0;
+  cursor: grab;
+  touch-action: none;
+  color: inherit;
+}
+
+.shopping-section.is-reorder-mode .shopping-item.is-dragging {
+  background-color: var(--fg);
+  color: var(--bg);
+  border: var(--border-w) solid var(--fg);
+  cursor: grabbing;
+}
+
+.shopping-section.is-reorder-mode .shopping-item.is-dragging .shopping-drag-handle {
+  cursor: grabbing;
+}
+
+body.is-shopping-dragging {
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grabbing;
 }
 
 /* RODAPÉ */
